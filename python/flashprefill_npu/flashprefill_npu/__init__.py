@@ -25,7 +25,14 @@ from this package; no operator source lives in the SGLang tree.
 from .prefill import FlashPrefill
 from .index import build_block_sparse_index_fast
 from .types import SparseIndex
+from .graph import welm_graph_sparse_attention
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
-__all__ = ["FlashPrefill", "SparseIndex", "build_block_sparse_index_fast", "__version__"]
+__all__ = [
+    "FlashPrefill",
+    "SparseIndex",
+    "build_block_sparse_index_fast",
+    "welm_graph_sparse_attention",
+    "__version__",
+]

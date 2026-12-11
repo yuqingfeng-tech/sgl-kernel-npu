@@ -14,7 +14,11 @@ flashprefill_npu/
 │   ├── prefill.py       # FlashPrefill：构造 / __call__ / index_select / block_sparse_attention
 │   ├── types.py         # SparseIndex（字段对齐 CUDA V2 包）
 │   ├── index.py         # V2 五步索引链（Triton-Ascend）
-│   ├── backends/        # attention backend：fia（默认）/ ascendc（预留）
+│   ├── backends/        # eager attention backend：fia（默认）/ ascendc（预留）
+│   ├── graph/           # capture-safe graph 路径：稀疏 prefill（Quest 选块 + sink）
+│   │   ├── sparse.py    # welm_graph_sparse_attention：纯 device tensor，可捕获
+│   │   ├── fused.py     # 可选 Triton 融合 kernel（FLASHPREFILL_FUSED=1）
+│   │   └── select.py    # 可选 Triton Quest 选块 kernel（FLASHPREFILL_SELECT_FUSED=1）
 │   ├── reference.py     # 纯 torch golden（CPU 可跑）
 │   ├── backward.py      # 反向 golden
 │   └── docs/spec.md     # 算子规格与算法链映射
@@ -63,6 +67,23 @@ out = attn(
 
 attention 主循环通过 backend 注册表解耦：默认 `fia`（纯 Python + `torch_npu.npu_fused_infer_attention_score`）；`ascendc` 是为原生 Ascend C kernel 预留的替换点（选用会给出明确报错）。可用 `FlashPrefill(backend="fia")` 或环境变量 `FLASHPREFILL_NPU_BACKEND` 选择。
 
+### Graph / cudagraph 路径
+
+eager 路径（`FlashPrefill`）之外，包还提供 capture-safe 的 graph 稀疏 prefill：
+
+```python
+from flashprefill_npu import welm_graph_sparse_attention
+# q:(T,h_q,d) k_cache:(pages,page,h_kv,d) v_cache:(pages,page,h_kv,dv)
+# block_table:(Bmax,NB) seqused_q/seqused_kv:(Bmax,) 均为 device tensor
+out = welm_graph_sparse_attention(
+    q, k_cache, v_cache, block_table, seqused_q, seqused_kv, scale, k_eff,
+    sink_logits=sink_kv, sink=2, window=4, last_n=2,
+    row_tile=256, stat_chunk=128, fused=False, fused_q_block=16,
+)   # -> (T, h_q, dv)；padding 行为 0
+```
+
+该路径全程 device tensor、静态形状、无 `.item()` / host sync，可在 prefill graph 内捕获重放。选块用 Quest 双向量代理，计算默认纯 torch gather，可选 `FLASHPREFILL_FUSED=1`（融合 kernel）与 `FLASHPREFILL_SELECT_FUSED=1`（融合选块）；任一失败自动降级回纯 torch 路径。sink logits 精确参与 softmax 分母但不进分子。SGLang 侧适配层（`flashprefill_backend.py::_forward_welm_flash_attention`）在 `FLASHPREFILL_PHASE2=1` 且非 SWA / 非 mirror 层、token 数达阈值时走该路径，否则继承 fallback 的 dense 实现。
+
 ## 验证
 
 ```bash
@@ -74,7 +95,7 @@ PYTHONPATH=. python3 tests/verify_npu.py
 # 结果写入 tests/verify_npu_results.json
 ```
 
-环境变量：`FLASHPREFILL_NPU_DENSE=1` 强制 dense；`FLASHPREFILL_FULL_CAUSAL_INDEX=1` 绕过索引走全量；`FLASHPREFILL_NPU_BACKEND=fia|ascendc` 切换 attention backend。
+环境变量：`FLASHPREFILL_NPU_DENSE=1` 强制 dense；`FLASHPREFILL_FULL_CAUSAL_INDEX=1` 绕过索引走全量；`FLASHPREFILL_NPU_BACKEND=fia|ascendc` 切换 attention backend。graph 路径：`FLASHPREFILL_PHASE2=1` 启用、`FLASHPREFILL_P2_MIN_BUCKET=8192` token 阈值、`FLASHPREFILL_KEEP_RATIO=0.05` 选块比例、`FLASHPREFILL_FUSED=1` / `FLASHPREFILL_SELECT_FUSED=1` 启用融合 kernel。
 
 ## 已知限制与验证状态
 
